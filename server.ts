@@ -10,6 +10,11 @@ import {
   type LanguageFocus,
   type ToneNuance,
 } from './src/data/claireProfile.ts';
+import {
+  listMaleVoices,
+  processVoiceTurn,
+  type VoiceTurnInput,
+} from './src/server/voiceTurnService.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,48 +32,9 @@ const liveAi = new GoogleGenAI({
   },
 });
 
-const CURATED_MALE_VOICES = [
-  {
-    id: 'Charon',
-    display_name: 'Charon',
-    description: 'Calm, poised baritone suited to French-inflected executive dialogue.',
-    gender: 'male',
-    language_code: 'multilingual',
-    accent: 'Warm / Measured',
-    pitch: 'Low-Mid',
-  },
-  {
-    id: 'Fenrir',
-    display_name: 'Fenrir',
-    description: 'Resonant, confident male voice with crisp articulation.',
-    gender: 'male',
-    language_code: 'multilingual',
-    accent: 'Direct / Grounded',
-    pitch: 'Deep',
-  },
-  {
-    id: 'Orus',
-    display_name: 'Orus',
-    description: 'Refined, steady cadence ideal for interview coaching and briefings.',
-    gender: 'male',
-    language_code: 'multilingual',
-    accent: 'Balanced / Formal',
-    pitch: 'Medium',
-  },
-  {
-    id: 'Puck',
-    display_name: 'Puck',
-    description: 'Expressive, lighter male register with natural conversational warmth.',
-    gender: 'male',
-    language_code: 'multilingual',
-    accent: 'Light / Conversational',
-    pitch: 'Mid-High',
-  },
-];
-
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '15mb' }));
 
   // Fetch curated male voices from Live API /voices with real error propagation if key is missing
   app.get('/api/voices', async (_req, res) => {
@@ -81,60 +47,8 @@ async function startServer() {
         return;
       }
 
-      const response = await liveAi.voices.list({
-        type: ['prebuilt'],
-        gender: ['male'],
-        page_size: 100,
-      });
-
-      const apiVoices = response.voices ?? [];
-      const curatedIds = new Set(CURATED_MALE_VOICES.map((v) => v.id.toLowerCase()));
-
-      const frenchOrMultilingual = apiVoices
-        .filter((v) => {
-          const lang = (v.language_code ?? '').toLowerCase();
-          const accent = (v.accent ?? '').toLowerCase();
-          const id = (v.id ?? '').toLowerCase();
-          return (
-            curatedIds.has(id) ||
-            lang.startsWith('fr') ||
-            accent.includes('french') ||
-            lang === 'en-us' ||
-            lang === 'en-gb'
-          );
-        })
-        .slice(0, 12)
-        .map((v) => ({
-          id: v.id ?? 'Charon',
-          display_name: v.display_name || v.id || 'Voice',
-          description: v.description || 'Preset male voice from Gemini Live.',
-          gender: v.gender || 'male',
-          language_code: v.language_code || 'multilingual',
-          accent: v.accent || 'Natural',
-          pitch: v.pitch || 'Medium',
-        }));
-
-      // Ensure our 4 flagship male voices appear first in a clean order
-      const mergedMap = new Map<string, (typeof CURATED_MALE_VOICES)[number]>();
-      for (const preset of CURATED_MALE_VOICES) {
-        const matched = apiVoices.find(
-          (v) => (v.id ?? '').toLowerCase() === preset.id.toLowerCase()
-        );
-        mergedMap.set(preset.id, {
-          ...preset,
-          description: matched?.description || preset.description,
-          language_code: matched?.language_code || preset.language_code,
-          accent: matched?.accent || preset.accent,
-          pitch: matched?.pitch || preset.pitch,
-        });
-      }
-      for (const v of frenchOrMultilingual) {
-        if (!mergedMap.has(v.id)) {
-          mergedMap.set(v.id, v);
-        }
-      }
-
-      res.json({ voices: Array.from(mergedMap.values()) });
+      const voices = await listMaleVoices();
+      res.json({ voices });
     } catch (error: unknown) {
       const message =
         error instanceof Error ? error.message : 'Failed to retrieve Live voices.';
@@ -143,9 +57,33 @@ async function startServer() {
     }
   });
 
+  // HTTP voice turn fallback route (mirrors Vercel /api/voice-turn serverless function)
+  app.post('/api/voice-turn', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({
+          error:
+            'GEMINI_API_KEY is not configured in Settings > Secrets.',
+        });
+        return;
+      }
+      const result = await processVoiceTurn((req.body ?? {}) as VoiceTurnInput);
+      res.json(result);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Voice turn processing failed.';
+      console.error('Error in /api/voice-turn:', error);
+      res.status(502).json({ error: message });
+    }
+  });
+
   // Health endpoint
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, configured: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({
+      ok: true,
+      configured: Boolean(process.env.GEMINI_API_KEY),
+      liveWebSocket: true,
+    });
   });
 
   const httpServer = http.createServer(app);

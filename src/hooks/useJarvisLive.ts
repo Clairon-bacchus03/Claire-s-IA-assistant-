@@ -62,14 +62,7 @@ function downsampleFloat32(
   return result;
 }
 
-function float32ToPcm16Base64(float32: Float32Array): string {
-  const pcm16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, float32[i]));
-    pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-  }
-
-  const bytes = new Uint8Array(pcm16.buffer);
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -78,21 +71,86 @@ function float32ToPcm16Base64(float32: Float32Array): string {
   return btoa(binary);
 }
 
-function base64Pcm16ToFloat32(base64: string): Float32Array<ArrayBuffer> {
+function float32ToPcm16Base64(float32: Float32Array): string {
+  const pcm16 = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, float32[i]));
+    pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+  return bytesToBase64(new Uint8Array(pcm16.buffer));
+}
+
+function encodeWav16kBase64(chunks: Float32Array[], sampleRate = 16000): string {
+  let totalSamples = 0;
+  for (const c of chunks) totalSamples += c.length;
+
+  const dataByteLength = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // Byte rate
+  view.setUint16(32, 2, true); // Block align
+  view.setUint16(34, 16, true); // Bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, dataByteLength, true);
+
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, chunk[i]));
+      const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+      view.setInt16(offset, int16, true);
+      offset += 2;
+    }
+  }
+
+  return bytesToBase64(new Uint8Array(buffer));
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const binary = atob(base64);
   const len = binary.length;
-  const bytes = new Uint8Array(len);
+  const buffer = new ArrayBuffer(len);
+  const bytes = new Uint8Array(buffer);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  const view = new DataView(bytes.buffer);
-  const sampleCount = Math.floor(bytes.byteLength / 2);
+  return buffer;
+}
+
+function base64Pcm16ToFloat32(base64: string): Float32Array<ArrayBuffer> {
+  const buffer = base64ToArrayBuffer(base64);
+  const view = new DataView(buffer);
+  const sampleCount = Math.floor(buffer.byteLength / 2);
   const float32 = new Float32Array(new ArrayBuffer(sampleCount * 4));
   for (let i = 0; i < sampleCount; i++) {
     const int16 = view.getInt16(i * 2, true);
     float32[i] = int16 / 32768;
   }
   return float32;
+}
+
+function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sum += samples[i] * samples[i];
+  }
+  return Math.sqrt(sum / samples.length);
 }
 
 export function useJarvisLive({
@@ -108,6 +166,7 @@ export function useJarvisLive({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const transportModeRef = useRef<'websocket' | 'serverless'>('websocket');
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -116,13 +175,48 @@ export function useJarvisLive({
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
 
   const isMutedRef = useRef(false);
+  const isJarvisSpeakingRef = useRef(false);
+  const isTurnBusyRef = useRef(false);
+  const isSessionActiveRef = useRef(false);
   const nextStartTimeRef = useRef(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const pendingPromptRef = useRef<string | null>(null);
 
+  // Refs for latest settings inside async/audio callbacks
+  const transcriptRef = useRef<TranscriptEntry[]>([]);
+  const voiceNameRef = useRef(voiceName);
+  const languageFocusRef = useRef(languageFocus);
+  const toneNuanceRef = useRef(toneNuance);
+
+  // Serverless VAD buffers
+  const preRollRef = useRef<Float32Array[]>([]);
+  const utteranceChunksRef = useRef<Float32Array[]>([]);
+  const vadActiveRef = useRef(false);
+  const silenceMsRef = useRef(0);
+
   useEffect(() => {
     isMutedRef.current = isMuted;
   }, [isMuted]);
+
+  useEffect(() => {
+    isJarvisSpeakingRef.current = isJarvisSpeaking;
+  }, [isJarvisSpeaking]);
+
+  useEffect(() => {
+    transcriptRef.current = transcript;
+  }, [transcript]);
+
+  useEffect(() => {
+    voiceNameRef.current = voiceName;
+  }, [voiceName]);
+
+  useEffect(() => {
+    languageFocusRef.current = languageFocus;
+  }, [languageFocus]);
+
+  useEffect(() => {
+    toneNuanceRef.current = toneNuance;
+  }, [toneNuance]);
 
   // Session duration timer
   useEffect(() => {
@@ -153,6 +247,13 @@ export function useJarvisLive({
   }, []);
 
   const cleanupAudioAndSocket = useCallback(() => {
+    isSessionActiveRef.current = false;
+    isTurnBusyRef.current = false;
+    vadActiveRef.current = false;
+    silenceMsRef.current = 0;
+    preRollRef.current = [];
+    utteranceChunksRef.current = [];
+
     stopQueuedOutputAudio();
 
     if (processorRef.current) {
@@ -213,7 +314,6 @@ export function useJarvisLive({
           };
           return updated;
         }
-        // Finalize any previous open turn from the other speaker
         const finalized = prev.map((item, idx) =>
           idx === prev.length - 1 ? { ...item, isFinal: true } : item
         );
@@ -278,21 +378,146 @@ export function useJarvisLive({
     source.start(startTime);
   }, []);
 
+  const playWavBase64 = useCallback(async (base64Wav: string) => {
+    const outputCtx = outputCtxRef.current;
+    const outputAnalyser = outputAnalyserRef.current;
+    if (!outputCtx || !outputAnalyser || !base64Wav) return;
+
+    if (outputCtx.state === 'suspended') {
+      await outputCtx.resume().catch(() => {});
+    }
+
+    const wavBuffer = base64ToArrayBuffer(base64Wav);
+    const decoded = await outputCtx.decodeAudioData(wavBuffer);
+    const source = outputCtx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(outputAnalyser);
+
+    stopQueuedOutputAudio();
+    activeSourcesRef.current.add(source);
+    setIsJarvisSpeaking(true);
+
+    source.onended = () => {
+      activeSourcesRef.current.delete(source);
+      if (activeSourcesRef.current.size === 0) {
+        setIsJarvisSpeaking(false);
+      }
+    };
+
+    source.start();
+  }, [stopQueuedOutputAudio]);
+
+  const submitServerlessTurn = useCallback(
+    async (opts: { audioBase64?: string; text?: string }) => {
+      if (isTurnBusyRef.current) return;
+      isTurnBusyRef.current = true;
+
+      try {
+        const res = await fetch('/api/voice-turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            audioBase64: opts.audioBase64,
+            audioMimeType: opts.audioBase64 ? 'audio/wav' : undefined,
+            text: opts.text,
+            history: transcriptRef.current.map((t) => ({
+              speaker: t.speaker,
+              text: t.text,
+            })),
+            voiceName: voiceNameRef.current,
+            languageFocus: languageFocusRef.current,
+            toneNuance: toneNuanceRef.current,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          userText?: string;
+          replyText?: string;
+          audioBase64?: string;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(data.error || 'Voice request failed.');
+        }
+
+        const spokenUser = (data.userText ?? '').trim();
+        const reply = (data.replyText ?? '').trim();
+        if (!spokenUser && !reply) {
+          return;
+        }
+
+        setTranscript((prev) => {
+          const next = [...prev.map((e) => ({ ...e, isFinal: true }))];
+          if (spokenUser && !opts.text) {
+            next.push({
+              id: `${Date.now()}-u`,
+              speaker: 'claire',
+              text: spokenUser,
+              timestamp: formatTimeNow(),
+              isFinal: true,
+            });
+          }
+          if (reply) {
+            next.push({
+              id: `${Date.now()}-j`,
+              speaker: 'jarvis',
+              text: reply,
+              timestamp: formatTimeNow(),
+              isFinal: true,
+            });
+          }
+          return next;
+        });
+
+        if (data.audioBase64 && isSessionActiveRef.current) {
+          await playWavBase64(data.audioBase64);
+        }
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach Jarvis voice endpoint.';
+        setErrorMessage(msg);
+      } finally {
+        isTurnBusyRef.current = false;
+      }
+    },
+    [playWavBase64]
+  );
+
   const connect = useCallback(
     async (initialPrompt?: string) => {
       if (connectionState === 'connecting' || connectionState === 'connected') {
-        if (initialPrompt && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: 'text', text: initialPrompt }));
-          setTranscript((prev) => [
-            ...prev.map((e) => ({ ...e, isFinal: true })),
-            {
-              id: `${Date.now()}-typed`,
-              speaker: 'claire',
-              text: initialPrompt,
-              timestamp: formatTimeNow(),
-              isFinal: true,
-            },
-          ]);
+        if (initialPrompt) {
+          if (
+            transportModeRef.current === 'websocket' &&
+            wsRef.current?.readyState === WebSocket.OPEN
+          ) {
+            wsRef.current.send(JSON.stringify({ type: 'text', text: initialPrompt }));
+            setTranscript((prev) => [
+              ...prev.map((e) => ({ ...e, isFinal: true })),
+              {
+                id: `${Date.now()}-typed`,
+                speaker: 'claire',
+                text: initialPrompt,
+                timestamp: formatTimeNow(),
+                isFinal: true,
+              },
+            ]);
+          } else if (transportModeRef.current === 'serverless') {
+            setTranscript((prev) => [
+              ...prev.map((e) => ({ ...e, isFinal: true })),
+              {
+                id: `${Date.now()}-typed`,
+                speaker: 'claire',
+                text: initialPrompt,
+                timestamp: formatTimeNow(),
+                isFinal: true,
+              },
+            ]);
+            submitServerlessTurn({ text: initialPrompt });
+          }
         }
         return;
       }
@@ -308,7 +533,7 @@ export function useJarvisLive({
           );
         }
 
-        // Create and unlock AudioContexts synchronously inside the tap gesture (critical for iOS Safari / mobile)
+        // Create and unlock AudioContexts synchronously inside the tap gesture
         const inputCtx = createAudioContext(16000);
         const outputCtx = createAudioContext(24000);
         inputCtxRef.current = inputCtx;
@@ -354,6 +579,104 @@ export function useJarvisLive({
         silentGain.connect(inputCtx.destination);
         processorRef.current = processor;
 
+        // Detect whether persistent WebSocket (/live) is supported by this host
+        let supportsLiveWebSocket = true;
+        try {
+          const healthRes = await fetch('/api/health');
+          if (healthRes.ok) {
+            const health = (await healthRes.json()) as {
+              configured?: boolean;
+              liveWebSocket?: boolean;
+            };
+            if (health.configured === false) {
+              throw new Error(
+                'GEMINI_API_KEY is not configured in environment variables.'
+              );
+            }
+            supportsLiveWebSocket = Boolean(health.liveWebSocket);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('GEMINI_API_KEY')) {
+            throw err;
+          }
+          supportsLiveWebSocket = false;
+        }
+
+        const activateServerlessMode = () => {
+          transportModeRef.current = 'serverless';
+          isSessionActiveRef.current = true;
+          setConnectionState('connected');
+
+          processor.onaudioprocess = (event) => {
+            if (!isSessionActiveRef.current || isMutedRef.current) return;
+            if (isJarvisSpeakingRef.current || isTurnBusyRef.current) return;
+
+            const rawChannel = event.inputBuffer.getChannelData(0);
+            const resampled = downsampleFloat32(rawChannel, inputCtx.sampleRate, 16000);
+            const copy = new Float32Array(resampled);
+            const rms = computeRms(copy);
+            const frameMs = (copy.length / 16000) * 1000;
+
+            if (!vadActiveRef.current) {
+              preRollRef.current.push(copy);
+              if (preRollRef.current.length > 2) {
+                preRollRef.current.shift();
+              }
+              if (rms > 0.018) {
+                vadActiveRef.current = true;
+                silenceMsRef.current = 0;
+                utteranceChunksRef.current = [...preRollRef.current];
+              }
+            } else {
+              utteranceChunksRef.current.push(copy);
+              if (rms > 0.015) {
+                silenceMsRef.current = 0;
+              } else {
+                silenceMsRef.current += frameMs;
+                if (silenceMsRef.current >= 1000) {
+                  const chunks = utteranceChunksRef.current;
+                  vadActiveRef.current = false;
+                  silenceMsRef.current = 0;
+                  utteranceChunksRef.current = [];
+                  preRollRef.current = [];
+
+                  const totalSamples = chunks.reduce((acc, c) => acc + c.length, 0);
+                  if (totalSamples >= 16000 * 0.35) {
+                    const wavBase64 = encodeWav16kBase64(chunks, 16000);
+                    submitServerlessTurn({ audioBase64: wavBase64 });
+                  }
+                }
+              }
+            }
+          };
+
+          if (pendingPromptRef.current) {
+            const textToSend = pendingPromptRef.current;
+            pendingPromptRef.current = null;
+            setTranscript((prev) => [
+              ...prev.map((e) => ({ ...e, isFinal: true })),
+              {
+                id: `${Date.now()}-starter`,
+                speaker: 'claire',
+                text: textToSend,
+                timestamp: formatTimeNow(),
+                isFinal: true,
+              },
+            ]);
+            submitServerlessTurn({ text: textToSend });
+          }
+        };
+
+        if (!supportsLiveWebSocket) {
+          activateServerlessMode();
+          return;
+        }
+
+        // Primary path: Real-time Gemini Live WebSocket
+        transportModeRef.current = 'websocket';
+        isSessionActiveRef.current = true;
+        let wsOpened = false;
+
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const params = new URLSearchParams({
           voice: voiceName,
@@ -379,10 +702,10 @@ export function useJarvisLive({
               data?: string;
               text?: string;
               message?: string;
-              reason?: string;
             };
 
             if (msg.type === 'ready') {
+              wsOpened = true;
               setConnectionState('connected');
               if (pendingPromptRef.current) {
                 const textToSend = pendingPromptRef.current;
@@ -424,12 +747,24 @@ export function useJarvisLive({
         };
 
         ws.onerror = () => {
+          // If WebSocket failed before opening (e.g., proxy blocked WS), fall back cleanly to serverless voice turns
+          if (!wsOpened && isSessionActiveRef.current) {
+            wsRef.current = null;
+            activateServerlessMode();
+            return;
+          }
           setErrorMessage('Unable to establish real-time voice WebSocket connection.');
           setConnectionState('error');
           cleanupAudioAndSocket();
         };
 
         ws.onclose = () => {
+          if (transportModeRef.current === 'serverless') return;
+          if (!wsOpened && isSessionActiveRef.current) {
+            wsRef.current = null;
+            activateServerlessMode();
+            return;
+          }
           setConnectionState((curr) => (curr === 'error' ? 'error' : 'idle'));
           cleanupAudioAndSocket();
         };
@@ -451,6 +786,7 @@ export function useJarvisLive({
       languageFocus,
       playPcmChunk,
       stopQueuedOutputAudio,
+      submitServerlessTurn,
       toneNuance,
       voiceName,
     ]
@@ -467,7 +803,10 @@ export function useJarvisLive({
     (text: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (
+        transportModeRef.current === 'websocket' &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
         wsRef.current.send(JSON.stringify({ type: 'text', text: trimmed }));
         setTranscript((prev) => [
           ...prev.map((e) => ({ ...e, isFinal: true })),
@@ -479,16 +818,34 @@ export function useJarvisLive({
             isFinal: true,
           },
         ]);
+      } else if (
+        transportModeRef.current === 'serverless' &&
+        connectionState === 'connected'
+      ) {
+        setTranscript((prev) => [
+          ...prev.map((e) => ({ ...e, isFinal: true })),
+          {
+            id: `${Date.now()}-msg`,
+            speaker: 'claire',
+            text: trimmed,
+            timestamp: formatTimeNow(),
+            isFinal: true,
+          },
+        ]);
+        submitServerlessTurn({ text: trimmed });
       } else {
         connect(trimmed);
       }
     },
-    [connect]
+    [connect, connectionState, submitServerlessTurn]
   );
 
   const updateLiveContext = useCallback(
     (nextLang: LanguageFocus, nextTone: ToneNuance) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (
+        transportModeRef.current === 'websocket' &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
         wsRef.current.send(
           JSON.stringify({
             type: 'context',
