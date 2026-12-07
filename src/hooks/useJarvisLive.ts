@@ -26,6 +26,42 @@ function formatTimeNow(): string {
   });
 }
 
+function createAudioContext(preferredRate: number): AudioContext {
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  try {
+    return new Ctx({ sampleRate: preferredRate });
+  } catch {
+    return new Ctx();
+  }
+}
+
+function downsampleFloat32(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = 16000
+): Float32Array {
+  if (inputSampleRate === targetSampleRate) {
+    return input;
+  }
+  const ratio = inputSampleRate / targetSampleRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    result[i] = count > 0 ? sum / count : input[Math.min(start, input.length - 1)];
+  }
+  return result;
+}
+
 function float32ToPcm16Base64(float32: Float32Array): string {
   const pcm16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i++) {
@@ -267,8 +303,18 @@ export function useJarvisLive({
 
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error('Microphone access is not supported in this browser.');
+          throw new Error(
+            'Microphone access is unavailable in this browser. Please open the link in Safari or Chrome over HTTPS.'
+          );
         }
+
+        // Create and unlock AudioContexts synchronously inside the tap gesture (critical for iOS Safari / mobile)
+        const inputCtx = createAudioContext(16000);
+        const outputCtx = createAudioContext(24000);
+        inputCtxRef.current = inputCtx;
+        outputCtxRef.current = outputCtx;
+        inputCtx.resume().catch(() => {});
+        outputCtx.resume().catch(() => {});
 
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
@@ -279,10 +325,12 @@ export function useJarvisLive({
         });
         mediaStreamRef.current = stream;
 
-        const inputCtx = new AudioContext({ sampleRate: 16000 });
-        const outputCtx = new AudioContext({ sampleRate: 24000 });
-        inputCtxRef.current = inputCtx;
-        outputCtxRef.current = outputCtx;
+        if (inputCtx.state === 'suspended') {
+          await inputCtx.resume().catch(() => {});
+        }
+        if (outputCtx.state === 'suspended') {
+          await outputCtx.resume().catch(() => {});
+        }
 
         const inputAnalyser = inputCtx.createAnalyser();
         inputAnalyser.fftSize = 128;
@@ -318,8 +366,9 @@ export function useJarvisLive({
         processor.onaudioprocess = (event) => {
           if (isMutedRef.current) return;
           if (ws.readyState !== WebSocket.OPEN) return;
-          const channelData = event.inputBuffer.getChannelData(0);
-          const base64Audio = float32ToPcm16Base64(channelData);
+          const rawChannel = event.inputBuffer.getChannelData(0);
+          const resampled = downsampleFloat32(rawChannel, inputCtx.sampleRate, 16000);
+          const base64Audio = float32ToPcm16Base64(resampled);
           ws.send(JSON.stringify({ type: 'audio', audio: base64Audio }));
         };
 

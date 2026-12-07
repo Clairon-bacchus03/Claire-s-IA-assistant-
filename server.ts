@@ -3,18 +3,18 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
+import { GoogleGenAI, type LiveServerMessage, Modality } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   buildJarvisSystemInstruction,
-  LanguageFocus,
-  ToneNuance,
+  type LanguageFocus,
+  type ToneNuance,
 } from './src/data/claireProfile.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Dedicated module-scope Live API client (v1beta required for BidiGenerateContent and /voices)
 const liveAi = new GoogleGenAI({
@@ -154,7 +154,7 @@ async function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   httpServer.on('upgrade', (request, socket, head) => {
-    const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    const reqUrl = new URL(request.url || '/', 'http://localhost');
     if (reqUrl.pathname === '/live') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
@@ -175,10 +175,16 @@ async function startServer() {
       return;
     }
 
-    const reqUrl = new URL(req.url || '/live', `http://${req.headers.host || 'localhost'}`);
+    const reqUrl = new URL(req.url || '/live', 'http://localhost');
     const voiceName = reqUrl.searchParams.get('voice') || 'Charon';
     const languageFocus = (reqUrl.searchParams.get('lang') || 'auto') as LanguageFocus;
     const toneNuance = (reqUrl.searchParams.get('tone') || 'parisian') as ToneNuance;
+
+    const pingInterval = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.ping();
+      }
+    }, 25000);
 
     let sessionClosed = false;
     let activeSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
@@ -312,6 +318,7 @@ async function startServer() {
     });
 
     clientWs.on('close', async () => {
+      clearInterval(pingInterval);
       sessionClosed = true;
       try {
         const session = activeSession ?? (await sessionPromise);
