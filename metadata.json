@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis — Claire Dumont",
+  "description": "Minimalist trilingual voice assistant for Claire Dumont in French, English, and Mandarin Chinese.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
